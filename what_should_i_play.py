@@ -1,164 +1,148 @@
-import requests
-import random
 import os
-import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import random
+from dataclasses import dataclass
+from typing import Optional, Dict, List
+import requests
 from dotenv import load_dotenv
 
-# Carrega as variáveis do arquivo .env
-load_dotenv()
+@dataclass
+class Game:
+    appid: int
+    name: str
+    playtime_forever: int
+    achievements: int = 0
 
-# Configurações da Steam API
-STEAM_API_KEY = os.getenv('STEAM_API_KEY')
-STEAM_ID = os.getenv('STEAM_ID')
-def get_games_and_playtime():
-    """Obtém lista de jogos da biblioteca Steam com tempo jogado"""
-    url = "http://api.steampowered.com/IPlayerService/GetOwnedGames/v0001/"
-    params = {
-        'key': STEAM_API_KEY,
-        'steamid': STEAM_ID,
-        'include_appinfo': True,
-        'include_played_free_games': True,
-        'format': 'json'
-    }
+    @property
+    def playtime_h(self) -> float:
+        """Retorna o tempo de jogo formatado em horas."""
+        return round(self.playtime_forever / 60, 2)
+
+
+class SteamAPI:
+    """Encapsula a comunicação com a API da Steam usando Session para reaproveitamento de conexões."""
     
-    try:
-        response = requests.get(url, params=params, timeout=30)
-        response.raise_for_status()
-        data = response.json()
-        games = data.get('response', {}).get('games', [])
-        return games
-    except requests.exceptions.JSONDecodeError as e:
-        print(f"❌ Erro ao decodificar JSON: {e}")
-        return []
-    except requests.exceptions.RequestException as e:
-        print(f"❌ Erro na requisição à API do Steam: {e}")
-        return []
-def get_achievements(appid):
-    """Obtém número de conquistas desbloqueadas para um jogo específico"""
-    url = "http://api.steampowered.com/ISteamUserStats/GetPlayerAchievements/v0001/"
-    params = {
-        'key': STEAM_API_KEY,
-        'steamid': STEAM_ID,
-        'appid': appid
-    }
-    try:
-        response = requests.get(url, params=params, timeout=5)  # Timeout reduzido para requisições mais rápidas
-        response.raise_for_status()
-        data = response.json()
+    def __init__(self, api_key: str, steam_id: str):
+        self.session = requests.Session()
+        self.session.params = {
+            'key': api_key,
+            'steamid': steam_id,
+            'format': 'json'
+        }
+
+    def get_games(self) -> List[Game]:
+        """Obtém a lista completa de jogos."""
+        url = "http://api.steampowered.com/IPlayerService/GetOwnedGames/v0001/"
+        params = {
+            'include_appinfo': True,
+            'include_played_free_games': True,
+        }
         
-        playerstats = data.get('playerstats', {})
-        if not playerstats.get('success', False):
-            return appid, 0
+        try:
+            response = self.session.get(url, params=params, timeout=10)
+            response.raise_for_status()
+            data = response.json()
+            games_data = data.get('response', {}).get('games', [])
+            return [
+                Game(
+                    appid=g['appid'], 
+                    name=g['name'], 
+                    playtime_forever=g.get('playtime_forever', 0)
+                ) for g in games_data
+            ]
+        except (requests.RequestException, ValueError) as e:
+            print(f"❌ Erro ao buscar biblioteca de jogos: {e}")
+            return []
+
+    def get_achievements_count(self, appid: int) -> int:
+        """Obtém a quantidade de conquistas desbloqueadas de um jogo específico."""
+        url = "http://api.steampowered.com/ISteamUserStats/GetPlayerAchievements/v0001/"
+        
+        try:
+            response = self.session.get(url, params={'appid': appid}, timeout=5)
+            response.raise_for_status()
+            data = response.json()
             
-        achievements = playerstats.get('achievements', [])
-        unlocked = sum(1 for ach in achievements if ach.get('achieved') == 1)
-        return appid, unlocked  # Retorna appid junto com as conquistas para facilitar o mapeamento
-    except requests.exceptions.RequestException:
-        return appid, 0
-    except (KeyError, ValueError):
-        return appid, 0
+            playerstats = data.get('playerstats', {})
+            if not playerstats.get('success', False):
+                return 0
+                
+            achievements = playerstats.get('achievements', [])
+            return sum(1 for ach in achievements if ach.get('achieved') == 1)
+        except requests.RequestException:
+            # Muitos jogos não possuem conquistas, a API retorna 400 nesses casos.
+            return 0
+        except (KeyError, ValueError):
+            return 0
 
-def get_achievements_parallel(appids):
-    """Busca conquistas para múltiplos jogos em paralelo usando ThreadPoolExecutor"""
-    achievements_dict = {}
-    
-    # Executa requisições em paralelo com até 10 threads simultâneas
-    with ThreadPoolExecutor(max_workers=10) as executor:
-        # Submete todas as requisições de uma vez
-        future_to_appid = {executor.submit(get_achievements, appid): appid for appid in appids}
-        
-        # Coleta os resultados conforme ficam prontos
-        for future in as_completed(future_to_appid):
-            appid, achievements = future.result()
-            achievements_dict[appid] = achievements
-    
-    return achievements_dict
-def sortear_jogos(games):
-    """Classifica jogos por tempo jogado e sorteia um de cada categoria otimizada com requisições paralelas"""
-    nunca_jogados = []
-    pouco_jogados = []
-    muito_jogados_com_conquistas = []
-    
-    # Separa jogos que precisam de consulta de conquistas
-    games_need_achievements = []
-    
-    for game in games:
-        appid = game['appid']
-        name = game['name']
-        playtime = game.get('playtime_forever', 0)  # Tempo em minutos
-        playtime_h = round(playtime / 60, 2)
 
-        if playtime == 0:
-            nunca_jogados.append((name, appid, playtime_h, 0))
-        elif playtime < 120:  # Menos de 2 horas
-            games_need_achievements.append((game, 'pouco'))
-        else:  # Mais de 2 horas
-            games_need_achievements.append((game, 'muito'))
-    
-    # Busca conquistas em paralelo para todos os jogos que precisam
-    if games_need_achievements:
-        appids = [game[0]['appid'] for game in games_need_achievements]
-        achievements_dict = get_achievements_parallel(appids)
-        
-        # Processa resultados das requisições paralelas
-        for game, categoria in games_need_achievements:
-            appid = game['appid']
-            name = game['name']
-            playtime_h = round(game.get('playtime_forever', 0) / 60, 2)
-            conquistas = achievements_dict.get(appid, 0)
-            
-            if categoria == 'pouco':
-                pouco_jogados.append((name, appid, playtime_h, conquistas))
-            elif categoria == 'muito' and conquistas > 0:
-                muito_jogados_com_conquistas.append((name, appid, playtime_h, conquistas))
+def sortear_jogos(api: SteamAPI, games: List[Game]) -> Dict[str, Optional[Game]]:
+    """Sorteia os jogos aplicando Lazy Fetching para as conquistas, economizando requisições."""
+    nunca_jogados = [g for g in games if g.playtime_forever == 0]
+    pouco_jogados = [g for g in games if 0 < g.playtime_forever < 300]
+    muito_jogados = [g for g in games if g.playtime_forever >= 1800]
 
-    # Sorteia um jogo de cada categoria, se disponível
-    return {
+    resultado = {
         'nunca_jogados': random.choice(nunca_jogados) if nunca_jogados else None,
-        'pouco_jogados': random.choice(pouco_jogados) if pouco_jogados else None,
-        'muito_jogados': random.choice(muito_jogados_com_conquistas) if muito_jogados_com_conquistas else None,
+        'pouco_jogados': None,
+        'muito_jogados': None
     }
+
+    # Processa 'pouco_jogados': Sorteia um primeiro, depois busca a conquista. (1 requisição)
+    if pouco_jogados:
+        jogo_pouco = random.choice(pouco_jogados)
+        jogo_pouco.achievements = api.get_achievements_count(jogo_pouco.appid)
+        resultado['pouco_jogados'] = jogo_pouco
+
+    # Processa 'muito_jogados': Embaralha e busca conquistas até achar > 0. (Evita varrer a lista inteira)
+    if muito_jogados:
+        random.shuffle(muito_jogados)
+        for jogo in muito_jogados:
+            qtd_conquistas = api.get_achievements_count(jogo.appid)
+            if qtd_conquistas > 0:
+                jogo.achievements = qtd_conquistas
+                resultado['muito_jogados'] = jogo
+                break
+
+    return resultado
+
+
 def main():
-    # Validação das configurações
-    if not STEAM_API_KEY or STEAM_API_KEY == 'YOUR_STEAM_API_KEY':
-        print("❌ Erro: STEAM_API_KEY não configurada. Configure a variável de ambiente STEAM_API_KEY.")
+    load_dotenv()
+    api_key = os.getenv('STEAM_API_KEY')
+    steam_id = os.getenv('STEAM_ID')
+
+    if not api_key or api_key == 'YOUR_STEAM_API_KEY':
+        print("❌ Erro: STEAM_API_KEY não configurada no ambiente.")
         return
     
-    if not STEAM_ID or STEAM_ID == 'YOUR_STEAM_ID':
-        print("❌ Erro: STEAM_ID não configurado. Configure a variável de ambiente STEAM_ID.")
+    if not steam_id or steam_id == 'YOUR_STEAM_ID':
+        print("❌ Erro: STEAM_ID não configurado no ambiente.")
         return
-    
+
+    api = SteamAPI(api_key, steam_id)
+
     print("🔄 Acessando sua biblioteca Steam...")
-    games = get_games_and_playtime()
+    games = api.get_games()
 
     if not games:
-        print("⚠ Nenhum jogo encontrado.")
+        print("⚠ Nenhum jogo encontrado ou falha na API.")
         return
 
     print(f"🎮 Total de jogos: {len(games)}\n")
-    sorteados = sortear_jogos(games)
+    sorteados = sortear_jogos(api, games)
 
-    print("🎲 Jogo nunca jogado:")
-    if sorteados['nunca_jogados']:
-        name, _, playtime, ach = sorteados['nunca_jogados']
-        print(f"🎮 {name} | ⏱ {playtime}h | 🏆 {ach} conquistas")
-    else:
-        print("❌ Nenhum encontrado.")
+    categorias = [
+        ("🎲 Jogo nunca jogado:", sorteados['nunca_jogados']),
+        ("\n⏳ Jogo jogado pouco (menos de 5h):", sorteados['pouco_jogados']),
+        ("\n🔥 Jogo muito jogado (mais de 30h) e com conquistas:", sorteados['muito_jogados'])
+    ]
 
-    print("\n⏳ Jogo jogado pouco:")
-    if sorteados['pouco_jogados']:
-        name, _, playtime, ach = sorteados['pouco_jogados']
-        print(f"🎮 {name} | ⏱ {playtime}h | 🏆 {ach} conquistas")
-    else:
-        print("❌ Nenhum encontrado.")
-
-    print("\n🔥 Jogo muito jogado e com conquistas:")
-    if sorteados['muito_jogados']:
-        name, _, playtime, ach = sorteados['muito_jogados']
-        print(f"🎮 {name} | ⏱ {playtime}h | 🏆 {ach} conquistas")
-    else:
-        print("❌ Nenhum encontrado.")
+    for titulo, jogo in categorias:
+        print(titulo)
+        if jogo:
+            print(f"🎮 {jogo.name} | ⏱ {jogo.playtime_h}h | 🏆 {jogo.achievements} conquistas")
+        else:
+            print("❌ Nenhum encontrado.")
 
 if __name__ == "__main__":
     main()
