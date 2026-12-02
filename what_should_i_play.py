@@ -6,7 +6,9 @@ import requests
 import re
 from dotenv import load_dotenv
 
-def carregar_lista_ignorados(filepath: str = "ignore_list.txt") -> set:
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+def carregar_lista_ignorados(filepath: str = os.path.join(BASE_DIR, "ignore_list.txt")) -> set:
     """Carrega AppIDs de um arquivo de texto para ignorar no sorteio."""
     if not os.path.exists(filepath):
         # Cria o arquivo vazio se não existir para facilitar o uso futuro
@@ -66,11 +68,11 @@ class SteamAPI:
             return [
                 Game(
                     appid=g['appid'], 
-                    name=g['name'], 
+                    name=g.get('name', f"App {g['appid']}"), 
                     playtime_forever=g.get('playtime_forever', 0)
                 ) for g in games_data
             ]
-        except (requests.RequestException, ValueError) as e:
+        except (requests.RequestException, KeyError, ValueError) as e:
             print(f"❌ Erro ao buscar biblioteca de jogos: {e}")
             return []
 
@@ -136,6 +138,7 @@ def exibir_sorteados(sorteados: dict):
 
 
 def main():
+    load_dotenv(os.path.join(BASE_DIR, ".env"))
     load_dotenv()
     api_key = os.getenv('STEAM_API_KEY')
     steam_id = os.getenv('STEAM_ID')
@@ -184,7 +187,11 @@ def main():
         print("4. Rerolar 'Muito jogado'")
         print("0. Encerrar")
         
-        opcao = input("\nEscolha uma opção: ").strip()
+        try:
+            opcao = input("\nEscolha uma opção: ").strip()
+        except (KeyboardInterrupt, EOFError):
+            print("\nEncerrando...")
+            break
         
         if opcao == '0':
             limpar_tela()
